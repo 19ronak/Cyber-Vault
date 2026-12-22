@@ -1,0 +1,185 @@
+CYBERVAULT — POSTGRESQL MIGRATION PATCH NOTES
+==============================================
+
+Branch Target (manual push required — no .git metadata in this workspace):
+  feature/cybervault-postgresql-complete
+Base Branch Referenced:
+  feature/supabase-postgres
+
+SUMMARY
+-------
+Migrated CyberVault completely from SQLite (node:sqlite / DatabaseSync) to
+Supabase-compatible PostgreSQL using the official `pg` Node.js driver and
+`DATABASE_URL`. Preserved the entire custom Argon2id authentication system,
+all 13 database tables and extra columns, strict per-user data isolation,
+all security controls, FileSentry, LinkShield, PDF reporting, notifications,
+and existing frontend UI/styling.
+
+No SQLite database implementation or silent fallback remains anywhere in the
+application.
+
+FILES ADDED
+-----------
+- server/db/migrations/001_initial_schema.sql
+    Idempotent PostgreSQL DDL for all 13 tables:
+      1. users
+      2. sessions
+      3. verification_tokens
+      4. password_reset_otps
+      5. login_activity
+      6. login_attempts
+      7. scans
+      8. scan_findings (includes `seq BIGSERIAL` for insertion-order parity)
+      9. file_content_analyses
+      10. malware_scan_results
+      11. app_settings
+      12. user_settings
+      13. notifications
+    Preserves all additional columns including:
+      - engine_versions_json
+      - contextual_assessment
+      - scoring_notes_json
+      - plain_explanation_json
+      - source_location
+      - mitigating_context
+      - notification category, link_path, dismissed, user_id
+    Uses TIMESTAMPTZ, BOOLEAN, CHECK constraints, foreign keys (ON DELETE CASCADE),
+    unique constraints, indexes, and non-destructive `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`
+    guards. Never drops tables or wipes existing production records.
+
+- server/db/migrate.ts
+    Transactional, advisory-locked (`pg_advisory_lock(741958231)`) migration
+    runner tracking applied migrations in `schema_migrations`, seeding default
+    `app_settings` via `ON CONFLICT (key) DO NOTHING`. Runnable on startup and
+    via `npm run db:migrate`. Fails fast with exit code 1 when `DATABASE_URL`
+    is missing or unreachable.
+
+- server/tests/testDbHelper.ts
+    Shared PostgreSQL helper for automated integration tests (`setupTestPostgres`,
+    `cleanupTestUsersByEmails`, `teardownTestPostgres`, `getTestDatabaseUrl`).
+
+- PATCH_NOTES.txt
+- DEPLOYMENT_STEPS.txt
+- TEST_RESULTS.txt
+
+FILES MODIFIED
+--------------
+- package.json
+    Added `pg` and `@types/pg` dependencies.
+    Added script `"db:migrate": "tsx server/db/migrate.ts"`.
+
+- server/config.ts
+    Removed SQLite `DB_PATH`.
+    Added `getDatabaseRuntimeConfig()` reading `DATABASE_URL`, `DATABASE_SSL`,
+    `DATABASE_SSL_REJECT_UNAUTHORIZED`, `DATABASE_SSL_CA`, `DATABASE_POOL_MAX`,
+    `DATABASE_IDLE_TIMEOUT_MS`, and `DATABASE_CONNECTION_TIMEOUT_MS`.
+    Added `config.corsAllowedOrigins` from `CORS_ALLOWED_ORIGINS` and `APP_URL`.
+    Retained production `SESSION_SECRET` minimum-length enforcement (32+ chars).
+
+- server/db/database.ts
+    Completely replaced `node:sqlite` / `DatabaseSync` with async `pg.Pool`.
+    Added Supabase-compatible SSL handling, pool error listener,
+    `DatabaseNotConfiguredError` (maps to HTTP 503), `isDatabaseConfigured()`,
+    `createDatabasePool()`, `getDb()`, `initializeDatabase()`,
+    `checkDatabaseHealth()`, `closeDatabase()`, `resetDbForTests()`,
+    `closeDbForTests()`, and `withTransaction()`.
+    Converted all 52 exported database operations to async parameterized SQL
+    (`$1, $2, ...`), including:
+      - `ILIKE` search filters
+      - batched `getFindingsByScanIds()` via `ANY($1::text[])` ordered by `seq ASC`
+      - `ON CONFLICT ... DO UPDATE` upserts
+      - UTC date aggregation via `to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')`
+      - ISO string and boolean row normalization helpers.
+
+- server/middleware/auth.ts
+    Added `requireDatabase` middleware (returns HTTP 503 if `DATABASE_URL` unset).
+    Converted `attachSession` to async PostgreSQL session lookup/touch.
+    Updated `requireAuth` to return 503 when database is unconfigured.
+    Updated `csrfProtection` to accept allowlisted origins from `config.corsAllowedOrigins`.
+    Preserved `HttpOnly; Secure; SameSite=None; Partitioned` session cookie settings.
+
+- server/routes/auth.ts
+    Converted every database operation to `await`.
+    Added `requireDatabase` on DB-backed auth routes and `handleAuthError()`
+    returning HTTP 503 on `DatabaseNotConfiguredError`.
+    Preserved all custom auth features: registration, email verification, login,
+    logout, password reset with OTP, password change, multi-device session
+    management & revocation, login activity, login attempt tracking/lockouts,
+    rate limiting, anti-enumeration responses, Argon2id hashing, and legacy
+    scrypt -> Argon2id transparent rehashing.
+
+- server/routes/api.ts
+    Converted every database operation to `await`.
+    Updated `GET /api/health` to run live `SELECT 1` against PostgreSQL:
+      - HTTP 200 `{ status: 'ok', database: 'connected' }` when healthy
+      - HTTP 503 `{ status: 'degraded', database: 'unconfigured' | 'disconnected' }` otherwise.
+    Added `handleApiError()` returning HTTP 503 on `DatabaseNotConfiguredError`.
+
+- server.ts
+    Added strict allowlisted `createCorsMiddleware()` (no wildcard `*` with credentials).
+    Runs async `initializeDatabase()` during startup:
+      - Production (`NODE_ENV=production`): fails fast (`exit(1)`) if `DATABASE_URL`
+        is missing or unreachable (never silently falls back to SQLite).
+      - Development preview: stays up for frontend preview while logging a clear
+        warning and returning HTTP 503 on `/api/health` and DB-backed API routes.
+    Added graceful `SIGINT` / `SIGTERM` shutdown calling `closeDatabase()`.
+
+- src/services/api.ts
+    Added optional `VITE_API_BASE_URL` prefix via `resolveApiUrl()` for both
+    `requestJson()` and `getReportPdfUrl()` (defaults to same-origin relative URLs).
+    No UI components or styling were changed.
+
+- render.yaml
+    Updated to `plan: free`, removed paid persistent SQLite disk, set
+    `STORAGE_DIR: /tmp/cybervault`, and added `DATABASE_URL` and
+    `CORS_ALLOWED_ORIGINS` (`sync: false`).
+
+- Dockerfile
+    Updated `STORAGE_DIR` and directory creation to `/tmp/cybervault`.
+
+- .env.example
+    Added `DATABASE_URL`, `DATABASE_SSL`, `DATABASE_SSL_REJECT_UNAUTHORIZED`,
+    `DATABASE_SSL_CA`, `DATABASE_POOL_MAX`, `DATABASE_IDLE_TIMEOUT_MS`,
+    `DATABASE_CONNECTION_TIMEOUT_MS`, `TEST_DATABASE_URL`,
+    `CORS_ALLOWED_ORIGINS`, and `VITE_API_BASE_URL` (placeholders only, no secrets).
+
+- README.md
+    Updated architecture, environment variable list, `npm run db:migrate`, and
+    Supabase + Render deployment instructions.
+
+- server/tests/auth.test.ts
+- server/tests/filesentry.test.ts
+- server/tests/linkshield.test.ts
+    Migrated tests off `node:sqlite` to `pg` via `testDbHelper.ts`.
+    Added explicit `t.skip(...)` gating when `DATABASE_URL` / `TEST_DATABASE_URL`
+    is not configured so unit tests run cleanly while live-DB tests report honestly
+    as skipped.
+    Added restart-persistence test in `auth.test.ts` verifying user accounts,
+    settings, and scans survive backend teardown, pool restart, and re-migration.
+    Fixed two LinkShield API tests (`blocks private IP and cloud metadata SSRF destinations`
+    and `classifies RFC 6761 .invalid domains honestly as reserved_invalid without suspect DNS warnings`)
+    to use `dbIt(...)` when `DATABASE_URL` is unset.
+
+FILES DELETED
+-------------
+- storage/cybervault.db
+- storage/cybervault.db-wal
+- storage/cybervault.db-shm
+
+FILE STORAGE & PERSISTENCE NOTES
+--------------------------------
+- Uploaded files are strictly ephemeral (`storage/temporary` or `/tmp/cybervault/temporary`)
+  and deleted immediately after scanning inside a `finally` block.
+- PDF reports are generated dynamically in memory from PostgreSQL records.
+- No Supabase Storage bucket is needed to persist accounts, sessions, settings,
+  scans, findings, notifications, or downloadable reports.
+
+SECURITY SAFEGUARDS PRESERVED / ADDED
+-------------------------------------
+- 100% parameterized SQL queries (`$1, $2, ...`) across all DB operations.
+- Custom Argon2id password hashing with transparent legacy scrypt rehashing.
+- `HttpOnly; Secure; SameSite=None; Partitioned` session cookies, CSRF origin/token
+  validation, account lockout tracking, rate limiting, and anti-enumeration errors.
+- Allowlisted CORS only (never reflects arbitrary origins or uses `*` with credentials).
+- Strict per-user `user_id` isolation across scans, settings, sessions, and notifications.
+- Secrets read strictly from server-side environment variables; zero secrets hardcoded.

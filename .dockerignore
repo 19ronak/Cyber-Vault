@@ -1,0 +1,14 @@
+node_modules
+dist
+.git
+.aistudio
+storage
+.env
+.env.*
+!.env.example
+*.log
+coverage
+.DS_Store
+*.zip
+fix-tests.ps1
+bun.lock

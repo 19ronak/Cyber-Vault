@@ -1,0 +1,126 @@
+CYBERVAULT — DEPLOYMENT & PERMANENT PERSISTENCE GUIDE
+====================================================
+
+1. CREATE A FREE SUPABASE POSTGRESQL DATABASE
+---------------------------------------------
+1. Sign in to https://supabase.com and create a new project (Free tier).
+2. Save the database password securely (avoid special URL characters or URL-encode them).
+3. Go to Project Settings -> Database -> Connection string -> URI.
+4. Choose the recommended connection string for your host:
+   - If your host supports IPv4 only (including Render Free tier), copy the
+     **Session pooler** URI (port 5432, host `*.pooler.supabase.com`).
+   - Do NOT use Transaction pooler mode unless you disable prepared statements
+     for advisory locks; Session pooler is recommended for CyberVault because
+     migrations use `pg_advisory_lock`.
+5. Keep SSL enabled. If needed, set `DATABASE_SSL=true` (Supabase pooler URIs
+   auto-enable SSL in `server/db/database.ts`).
+
+2. REQUIRED PRODUCTION ENVIRONMENT VARIABLES
+--------------------------------------------
+Set these on your backend host (never commit them to Git):
+
+  NODE_ENV=production
+  PORT=10000
+  STORAGE_DIR=/tmp/cybervault
+  DATABASE_URL=postgresql://postgres.<project-ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres
+  SESSION_SECRET=<generate a random 64-char hex string>
+  APP_URL=https://<your-deployed-app-url>
+  CORS_ALLOWED_ORIGINS=https://<your-frontend-url>   # only needed if split hosting
+  MAX_UPLOAD_MB=25
+
+Optional integrations:
+  EMAIL_PROVIDER=auto
+  SMTP_HOST / SMTP_PORT / SMTP_USER / SMTP_PASS / SMTP_FROM
+  RESEND_API_KEY / BREVO_API_KEY / SENDGRID_API_KEY
+  VIRUSTOTAL_API_KEY
+  GOOGLE_SAFE_BROWSING_API_KEY
+  CLAMAV_HOST=127.0.0.1
+  CLAMAV_PORT=3310
+  YARA_RULES_DIR=/app/rules
+
+3. OPTION A (RECOMMENDED): RENDER FREE TIER (DOCKER) + SUPABASE FREE TIER
+-------------------------------------------------------------------------
+This deploys the full Express backend, React frontend, ClamAV, and YARA in a
+single container using the updated `render.yaml` blueprint (no paid disk needed):
+
+1. Push this project to your GitHub repository on a new branch (see Step 7).
+2. In Render (https://render.com), click New -> Blueprint and select your repo
+   and branch (`feature/cybervault-postgresql-complete`).
+3. Render reads `render.yaml` (`plan: free`, `runtime: docker`, `healthCheckPath: /api/health`).
+4. Enter values for the `sync: false` environment variables:
+   - `DATABASE_URL` (your Supabase Session pooler URI)
+   - `APP_URL` (your Render URL, e.g. https://cybervault.onrender.com)
+   - `CORS_ALLOWED_ORIGINS` (leave blank if frontend & backend share the same URL)
+   - Optional: `VIRUSTOTAL_API_KEY`, `GOOGLE_SAFE_BROWSING_API_KEY`, email vars.
+5. Deploy. On startup, CyberVault automatically runs `001_initial_schema.sql`
+   inside an advisory-locked transaction. It creates missing tables/indexes
+   idempotently and NEVER drops tables or deletes existing users.
+6. Confirm `GET https://<your-render-url>/api/health` returns HTTP 200:
+   `{"status":"ok","service":"CyberVault","database":"connected"}`.
+
+Note: Render Free tier web services sleep after inactivity and cold-start on the
+next request. Because all user accounts, sessions, settings, scans, and
+notifications live in Supabase PostgreSQL, zero data is lost on sleep, restart,
+or redeployment.
+
+4. OPTION B (OPTIONAL): SPLIT FRONTEND + BACKEND HOSTING
+--------------------------------------------------------
+If you host the static Vite build (`dist/`) separately from the Express API:
+1. On the frontend build, set:
+   `VITE_API_BASE_URL=https://<your-backend-api-url>`
+   and rebuild (`npm run build`).
+2. On the backend, set:
+   `APP_URL=https://<your-frontend-url>`
+   `CORS_ALLOWED_ORIGINS=https://<your-frontend-url>`
+3. Ensure both frontend and backend are served over HTTPS so session cookies
+   (`HttpOnly; Secure; SameSite=None; Partitioned`) work across origins.
+
+5. RUN MIGRATIONS & LIVE DB TESTS LOCALLY BEFORE DEPLOYING
+----------------------------------------------------------
+With `DATABASE_URL` (or a separate `TEST_DATABASE_URL`) exported in your shell
+or local `.env`:
+
+  # Apply schema migrations idempotently
+  npm run db:migrate
+
+  # Run full test suite INCLUDING live PostgreSQL & restart-persistence tests
+  TEST_DATABASE_URL="postgresql://..." npm test
+
+6. HOSTING NOTE ABOUT GOOGLE AI STUDIO PREVIEW
+----------------------------------------------
+- CyberVault's Express backend (`server.ts`, bound to `0.0.0.0:3000`) supports
+  connecting to external Supabase PostgreSQL via `DATABASE_URL` when configured.
+- Native ClamAV and YARA binaries are NOT pre-installed in the lightweight
+  AI Studio preview container (FileSentry automatically falls back to its
+  built-in JS pattern matcher there).
+- Deploying with `Dockerfile` / `render.yaml` on Render + Supabase gives you
+  permanent PostgreSQL storage PLUS full containerized ClamAV and YARA support.
+
+7. MANUAL GIT COMMANDS (REQUIRED — NO .git FOLDER IN THIS WORKSPACE)
+--------------------------------------------------------------------
+Because this workspace does not contain Git metadata or GitHub credentials,
+no branch or commit was pushed automatically. After downloading/exporting the
+updated project files into your local clone of `19ronak/cyber-vault`:
+
+  git fetch origin
+  git checkout feature/supabase-postgres
+  git pull origin feature/supabase-postgres
+  git checkout -b feature/cybervault-postgresql-complete
+
+  # Copy the updated project files into the repository root, EXCLUDING:
+  #   .env, node_modules/, dist/, storage/, .git/
+
+  git status
+  git add -A
+  git reset -- .env node_modules dist storage 2>/dev/null || true
+  git commit -m "Complete Supabase PostgreSQL migration with permanent persistence"
+  git push -u origin feature/cybervault-postgresql-complete
+
+8. POST-DEPLOYMENT PERSISTENCE CHECKLIST
+----------------------------------------
+[ ] GET /api/health returns HTTP 200 and `"database":"connected"`.
+[ ] Register a new user account and verify the row exists in Supabase Table Editor (`users`).
+[ ] Trigger a manual redeploy / restart of the backend service.
+[ ] Log back in with the exact same account — confirm login succeeds and saved
+    settings, scan history, and notifications are still present.
+[ ] Check `schema_migrations` table contains `001_initial_schema.sql`.

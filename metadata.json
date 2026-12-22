@@ -1,0 +1,6 @@
+{
+  "name": "CyberVault",
+  "description": "Unified file and URL security inspection and threat intelligence platform featuring independent FileSentry and LinkShield analysis workspaces.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
